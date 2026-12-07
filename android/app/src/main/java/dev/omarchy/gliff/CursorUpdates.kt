@@ -66,10 +66,14 @@ class CursorUpdates(
                             offset += 4
                         }
                         android.util.Log.i("GliffCursor","shape id=${s.id.toUInt()} size=${s.width}x${s.height} hotspot=${s.hotX},${s.hotY} sourceScale=${s.scale} nonzeroAlpha=$opaque")
-                        overlay.shape(s.id,s.width,s.height,s.hotX,s.hotY,1000.0/s.scale,pixels)
+                        // Some compositors report a cursor image with no visible pixels. Drawing it
+                        // would hide the pointer, so keep the standard arrow for that shape instead.
+                        if (opaque == 0) overlay.blankShape(s.id) else overlay.shape(s.id,s.width,s.height,s.hotX,s.hotY,1000.0/s.scale,pixels)
                     }
                     position.getAndSet(null)?.let { p ->
-                        val x = p.x*1000.0/p.scale; val y = p.y*1000.0/p.scale
+                        // Hyprland reports the pointer in logical (already scaled) units, the same
+                        // space absolute pointer commands use, so no further scaling applies.
+                        val x = p.x; val y = p.y
                         overlay.position(p.id,x,y,p.visible); observed(x,y,p.visible)
                     }
                 } else clear()

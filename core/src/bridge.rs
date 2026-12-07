@@ -5,7 +5,7 @@ use crate::{
     transport::{self, ConnectOptions},
 };
 use jni::{
-    objects::{JObject, JString},
+    objects::{JByteArray, JObject, JString},
     sys::{jboolean, jbyteArray, jdouble, jint, jlong, JNI_FALSE, JNI_TRUE},
     JNIEnv,
 };
@@ -23,6 +23,8 @@ use zeroize::Zeroizing;
 struct Entry {
     commands: mpsc::Sender<Control>,
     actions: mpsc::Sender<crate::desktop::Action>,
+    input: Arc<crate::input::Input>,
+    audio: Arc<crate::audio::Audio>,
     events: Mutex<mpsc::Receiver<Vec<u8>>>,
     terminal: Mutex<VecDeque<Vec<u8>>>,
     cancel: watch::Sender<bool>,
@@ -97,6 +99,8 @@ impl Registry {
         let entry = Arc::new(Entry {
             commands,
             actions,
+            input: Arc::new(crate::input::Input::new()),
+            audio: Arc::new(crate::audio::Audio::new()),
             events: Mutex::new(event_rx),
             terminal: Mutex::new(VecDeque::new()),
             cancel,
@@ -114,6 +118,8 @@ impl Registry {
     fn finish(&self, entry: &Entry, result: Result<(), &'static str>) {
         // No completed worker retains queued video allocations waiting for poll.
         // Preserve only two bounded terminal events until explicit handle close.
+        entry.input.close();
+        entry.audio.close();
         let host_key = discard_events(entry);
         let mut terminal = lock(&entry.terminal);
         terminal.clear();
@@ -134,6 +140,8 @@ impl Registry {
         if let Some(index) = entries.iter().position(|(key, _)| *key == id as u64) {
             let (_, entry) = entries.swap_remove(index);
             let _ = entry.cancel.send(true);
+            entry.input.close();
+            entry.audio.close();
             let _ = discard_events(&entry);
             lock(&entry.terminal).clear();
         }
@@ -164,8 +172,10 @@ fn start(options: ConnectOptions) -> Option<u64> {
     } = REGISTRY.register()?;
     runtime.spawn(async move {
         let _ = events.try_send(session::text_event(1, "Connecting with pinned host key"));
+        let input = entry.input.clone();
+        let audio = entry.audio.clone();
         let result = tokio::spawn(transport::run_with_desktop(
-            options, commands, actions, events, cancel,
+            options, commands, actions, input, audio, events, cancel,
         ))
         .await
         .unwrap_or(Err("session worker failed"));
@@ -445,4 +455,115 @@ pub extern "system" fn Java_dev_omarchy_gliff_NativeCore_openSessionOnOutput(
         false,
         Some(output),
     )
+}
+
+/// Starts controller/relative-pointer passthrough for this session. Idempotent;
+/// false for an unknown, closing or finished session. Status arrives as event 15.
+#[no_mangle]
+pub extern "system" fn Java_dev_omarchy_gliff_NativeCore_openInput(
+    _env: JNIEnv<'_>,
+    _object: JObject<'_>,
+    handle: jlong,
+) -> jboolean {
+    std::panic::catch_unwind(|| {
+        let entry = entry(handle)?;
+        if *entry.cancel.borrow() {
+            return None;
+        }
+        entry.input.open().then_some(JNI_TRUE)
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(JNI_FALSE)
+}
+
+/// Validates and queues one passthrough packet (see input.rs). Returns an
+/// `input::SendStatus`: 0 queued, 1 queue full (resend the latest state
+/// shortly; never for releases), 2 not open (unknown/closing session or the
+/// helper is not running; reopen first), 3 rejected (malformed).
+#[no_mangle]
+pub extern "system" fn Java_dev_omarchy_gliff_NativeCore_sendInput(
+    env: JNIEnv<'_>,
+    _object: JObject<'_>,
+    handle: jlong,
+    packet: JByteArray<'_>,
+) -> jint {
+    use crate::input::SendStatus;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(entry) = entry(handle) else {
+            return SendStatus::NotOpen;
+        };
+        if packet.is_null() {
+            return SendStatus::Rejected;
+        }
+        let Some(len) = env
+            .get_array_length(&packet)
+            .ok()
+            .and_then(|len| usize::try_from(len).ok())
+            .filter(|len| (1..=crate::input::MAX_PACKET).contains(len))
+        else {
+            return SendStatus::Rejected;
+        };
+        let mut buffer = [0i8; crate::input::MAX_PACKET];
+        if env
+            .get_byte_array_region(&packet, 0, &mut buffer[..len])
+            .is_err()
+        {
+            return SendStatus::Rejected;
+        }
+        entry.input.submit(&buffer.map(|b| b as u8)[..len])
+    }))
+    .unwrap_or(SendStatus::NotOpen) as jint
+}
+
+/// Turns desktop audio (monitor capture of the host's default sink; the
+/// desktop speakers keep playing) on or off for this session. Idempotent.
+/// Returns 0 for an unknown, closing or finished session (or a non-boolean
+/// argument). Otherwise, for on, the run number (1 or more) that this
+/// session's event 16 statuses carry until audio is turned off; for off, 1.
+/// Turning it on from off starts a new run. Off discards queued packets at once.
+#[no_mangle]
+pub extern "system" fn Java_dev_omarchy_gliff_NativeCore_setAudio(
+    _env: JNIEnv<'_>,
+    _object: JObject<'_>,
+    handle: jlong,
+    on: jboolean,
+) -> jint {
+    std::panic::catch_unwind(|| {
+        if on != JNI_FALSE && on != JNI_TRUE {
+            return None;
+        }
+        let entry = entry(handle)?;
+        if *entry.cancel.borrow() {
+            return None;
+        }
+        let run = entry.audio.set(on == JNI_TRUE)?;
+        // Runs stay within 1..=i32::MAX; 0 is reserved for "rejected".
+        Some(if on == JNI_TRUE { run as jint } else { 1 })
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
+/// Non-blocking: the oldest queued audio packet,
+/// `[sequence u32 LE][flags u8][one Opus packet]`, or null when none is queued
+/// or the session is unknown. Flags bit 0: packets before this one are missing;
+/// bit 1: a new encoder stream starts here (reset the decoder). Poll from one
+/// consumer thread.
+#[no_mangle]
+pub extern "system" fn Java_dev_omarchy_gliff_NativeCore_pollAudio(
+    env: JNIEnv<'_>,
+    _object: JObject<'_>,
+    handle: jlong,
+) -> jbyteArray {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let packet = entry(handle)?.audio.poll()?;
+        env.byte_array_from_slice(&packet)
+            .ok()
+            .map(|array| array.into_raw())
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(std::ptr::null_mut())
 }

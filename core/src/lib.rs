@@ -1,8 +1,10 @@
 //! Bounded Gliff protocol session, pinned SSH transport and direct JNI bridge.
 //! Video decoding and Android UI live outside this crate.
 
+pub mod audio;
 mod bridge;
 mod desktop;
+pub mod input;
 pub mod protocol;
 pub mod session;
 pub mod transport;

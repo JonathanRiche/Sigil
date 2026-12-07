@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Sigil mark: a diamond around a smaller diamond, kept inside the adaptive-icon safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:pathData="M54,29L75,54L54,79L33,54Z" android:strokeColor="#FF2FC6C8" android:strokeWidth="5.5" android:strokeLineJoin="round" />
+    <path android:pathData="M54,44.5L62,54L54,63.5L46,54Z" android:fillColor="#FF7BE6E4" />
+</vector>

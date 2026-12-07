@@ -15,34 +15,75 @@ import android.graphics.drawable.Drawable
 import android.view.View
 import android.widget.Button
 
-/** Colours for the lower control deck: a graphite or aluminium keyboard surface. Local appearance only. */
-class DeckTheme private constructor(val dark: Boolean) {
+/**
+ * Colours for the lower control deck. Built in as graphite and aluminium, or derived from the
+ * connected desktop's Omarchy theme. Local appearance only.
+ */
+class DeckTheme private constructor(val dark: Boolean,palette: Map<String,Int>?) {
     private fun pick(night: Long,day: Long) = (if (dark) night else day).toInt()
-    val deck = pick(0xff0c0c0e,0xff9c9b97)
-    val keyTop = pick(0xff262629,0xfff6f5f1)
-    val keyBottom = pick(0xff1c1c1f,0xffe7e6e1)
-    val keyDown = pick(0xff141416,0xffd2d1cc)
-    val keyEdge = pick(0xff000000,0xff7b7a76)
+    private val base = palette?.get("background")
+    private val ink = palette?.get("foreground")
+    private fun mix(from: Int,to: Int,amount: Float) = android.graphics.Color.rgb(
+        (android.graphics.Color.red(from)+(android.graphics.Color.red(to)-android.graphics.Color.red(from))*amount).toInt(),
+        (android.graphics.Color.green(from)+(android.graphics.Color.green(to)-android.graphics.Color.green(from))*amount).toInt(),
+        (android.graphics.Color.blue(from)+(android.graphics.Color.blue(to)-android.graphics.Color.blue(from))*amount).toInt())
+    /** A step from the theme's background toward its foreground, or the built-in colour. */
+    private fun tone(amount: Float,night: Long,day: Long) = if (base != null && ink != null) mix(base,ink,amount) else pick(night,day)
+    private fun bright(color: Int) = (android.graphics.Color.red(color)*299+android.graphics.Color.green(color)*587+android.graphics.Color.blue(color)*114)/1000
+    val deck = base ?: pick(0xff0c0c0e,0xff9c9b97)
+    val keyTop = if (base != null && !dark) mix(base,0xffffffff.toInt(),0.75f) else tone(0.13f,0xff262629,0xfff6f5f1)
+    val keyBottom = if (base != null && !dark) mix(base,0xffffffff.toInt(),0.5f) else tone(0.08f,0xff1c1c1f,0xffe7e6e1)
+    val keyDown = tone(0.03f,0xff141416,0xffd2d1cc)
+    val keyEdge = if (base != null) mix(base,0xff000000.toInt(),if (dark) 0.7f else 0.3f) else pick(0xff000000,0xff7b7a76)
     val keyShine = pick(0x16ffffff,0xffffffff)
-    val label = pick(0xfff1f1f3,0xff4a494e)
-    val dim = pick(0xff9a9aa2,0xff6b6a6f)
-    val rail = pick(0xff1a1a1d,0xffadaca7)
-    val railDown = pick(0xff2c2c31,0xffc6c5c0)
-    val railIcon = pick(0xffd4d4da,0xfffafaf8)
-    val pad = pick(0xff131315,0xffe6e5e1)
+    val label = if (base != null && ink != null) mix(ink,if (dark) 0xffffffff.toInt() else 0xff000000.toInt(),0.25f) else pick(0xfff1f1f3,0xff4a494e)
+    val dim = tone(0.62f,0xff9a9aa2,0xff6b6a6f)
+    val rail = tone(0.09f,0xff1a1a1d,0xffadaca7)
+    val railDown = tone(0.2f,0xff2c2c31,0xffc6c5c0)
+    val railIcon = if (ink != null && base != null) mix(ink,if (dark) 0xffffffff.toInt() else 0xff000000.toInt(),0.2f) else pick(0xffd4d4da,0xfffafaf8)
+    val pad = if (base != null && !dark) mix(base,0xffffffff.toInt(),0.6f) else tone(0.04f,0xff131315,0xffe6e5e1)
     val padLine = pick(0x24ffffff,0x99ffffff)
-    val hint = pick(0xff6c6c76,0xff84837e)
-    val onDeck = pick(0xff8c8c96,0xfff2f1ed)
-    val accent = 0xff2fc6c8.toInt()
-    val accentDown = 0xff249fa1.toInt()
-    val onAccent = 0xff04292a.toInt()
-    val danger = 0xffff5a5f.toInt()
+    val hint = tone(0.42f,0xff6c6c76,0xff84837e)
+    val onDeck = tone(0.6f,0xff8c8c96,0xfff2f1ed)
+    val accent = palette?.get("accent") ?: 0xff2fc6c8.toInt()
+    val accentDown = mix(accent,0xff000000.toInt(),0.2f)
+    val onAccent = if (palette?.get("accent") == null) 0xff04292a.toInt() else if (bright(accent) > 140) mix(accent,0xff000000.toInt(),0.82f) else 0xffffffff.toInt()
+    val danger = palette?.get("red") ?: 0xffff5a5f.toInt()
     companion object {
-        const val AUTO = "auto"; const val DARK = "dark"; const val LIGHT = "light"
+        const val AUTO = "auto"; const val DARK = "dark"; const val LIGHT = "light"; const val OMARCHY = "omarchy"
+        /** The connected desktop's theme, kept after disconnecting so the deck does not flash back. */
+        private var remote: RemoteTheme? = null
+        private var restored = false
         fun mode(context: Context) = context.getSharedPreferences("controls",Context.MODE_PRIVATE).getString("deck_theme",AUTO) ?: AUTO
+        fun remoteName(context: Context) = remembered(context)?.name.orEmpty()
+        private fun remembered(context: Context): RemoteTheme? {
+            if (remote == null && !restored) {
+                restored = true
+                remote = runCatching {
+                    val saved = org.json.JSONObject(context.getSharedPreferences("controls",Context.MODE_PRIVATE).getString("omarchy_theme","") ?: "")
+                    val listed = saved.getJSONObject("colors"); val colors = HashMap<String,Int>()
+                    for (key in listed.keys()) if (colors.size < 64) colors[key] = listed.getInt(key)
+                    if ("background" in colors && "foreground" in colors) RemoteTheme(saved.optString("name"),saved.optBoolean("dark",true),colors) else null
+                }.getOrNull()
+            }
+            return remote
+        }
+        /** Record the desktop's theme; true when it differs from the one already held. */
+        fun acceptRemote(context: Context,theme: RemoteTheme?): Boolean {
+            if (theme == null || theme == remembered(context)) return false
+            remote = theme
+            val colors = org.json.JSONObject(); theme.colors.forEach { (key,value) -> colors.put(key,value) }
+            context.getSharedPreferences("controls",Context.MODE_PRIVATE).edit().putString("omarchy_theme",org.json.JSONObject().put("name",theme.name).put("dark",theme.dark).put("colors",colors).toString()).apply()
+            return true
+        }
         fun of(context: Context): DeckTheme {
             val night = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK != Configuration.UI_MODE_NIGHT_NO
-            return DeckTheme(when (mode(context)) { DARK -> true; LIGHT -> false; else -> night })
+            return when (mode(context)) {
+                DARK -> DeckTheme(true,null); LIGHT -> DeckTheme(false,null)
+                // Until a desktop has reported its theme, this falls back to the phone's setting.
+                OMARCHY -> remembered(context)?.let { DeckTheme(it.dark,it.colors) } ?: DeckTheme(night,null)
+                else -> DeckTheme(night,null)
+            }
         }
     }
 }
@@ -105,6 +146,8 @@ class DeckIcon(kind: String,private val density: Float,tint: Int = 0xffaaaaaa.to
             "down" to "M6.5 9.5l5.5 5.5l5.5-5.5",
             "zoom" to "M11 4a7 7 0 1 0 0 14a7 7 0 0 0 0-14z M16 16l4.5 4.5 M11 8.5v5 M8.5 11h5",
             "appearance" to "M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18z M12 3v18 M12 7.5h7.7 M12 12h9 M12 16.5h7.7",
+            "check" to "M5 12.5l4.5 4.5L19 7.5",
+            "mouse" to "M12 3a6 6 0 0 1 6 6v6a6 6 0 0 1-12 0V9a6 6 0 0 1 6-6z M12 7v3.5",
             "close" to "M6.5 6.5l11 11 M17.5 6.5l-11 11",
             "sigil" to "M12 2.5l8 9.5l-8 9.5l-8-9.5z M12 8l3.4 4l-3.4 4l-3.4-4z"
         )
@@ -191,6 +234,10 @@ class KeyView(context: Context,private val theme: DeckTheme,private val kind: In
     /** Draw the content rotated a quarter turn, for tall capsules in a side rail. */
     var vertical = false
         set(value) { field = value; invalidate() }
+    /** Small second legend in the top corner, for a key's long-press character. */
+    var hint = ""
+        set(value) { if (field != value) { field = value; invalidate() } }
+    private val hintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.RIGHT; typeface = Typeface.create("sans-serif-medium",Typeface.NORMAL) }
     var muted = false
         set(value) { field = value; invalidate() }
     var lit: Boolean
@@ -202,6 +249,18 @@ class KeyView(context: Context,private val theme: DeckTheme,private val kind: In
     var radiusDp: Float
         get() = face.radius/density
         set(value) { face.radius = value*density; invalidate() }
+    private var insetX = 0
+    private var insetY = 0
+    /**
+     * Make the view larger than the key it draws. The margin around a key then belongs to that
+     * key's touch target, so a tap that lands between two keys still types the nearer one.
+     */
+    fun setInsets(x: Int,y: Int) {
+        if (x == insetX && y == insetY) return
+        insetX = x; insetY = y
+        background = if (x == 0 && y == 0) face else android.graphics.drawable.InsetDrawable(face,x,y,x,y)
+        invalidate()
+    }
     init { background = face; isClickable = true; isFocusable = true }
     override fun getAccessibilityClassName(): CharSequence = Button::class.java.name
     override fun drawableStateChanged() { super.drawableStateChanged(); invalidate() }
@@ -215,10 +274,17 @@ class KeyView(context: Context,private val theme: DeckTheme,private val kind: In
         }
         val alpha = if (isEnabled) 255 else 96
         val travel = if (isPressed && face.raised) face.depth*0.6f else 0f
-        val cx = width/2f; val cy = (height-face.depth)/2f+travel
-        val length = if (vertical) height.toFloat() else width.toFloat()
+        // The touch target may be larger than the drawn key; draw inside the inset area.
+        val w = width-2*insetX; val h = height-2*insetY
+        val whole = canvas.save(); canvas.translate(insetX.toFloat(),insetY.toFloat())
+        if (hint.isNotEmpty()) {
+            hintPaint.color = theme.dim; hintPaint.alpha = if (isEnabled) 230 else 90; hintPaint.textSize = 11f*resources.displayMetrics.scaledDensity
+            canvas.drawText(hint,w-8f*density,travel+17f*density,hintPaint)
+        }
+        val cx = w/2f; val cy = (h-face.depth)/2f+travel
+        val length = if (vertical) h.toFloat() else w.toFloat()
         val glyph = icon
-        val glyphSize = if (glyph == null) 0f else minOf(20f*density,minOf(width,height)-6f*density)
+        val glyphSize = if (glyph == null) 0f else minOf(20f*density,minOf(w,h)-6f*density)
         val gap = if (glyph != null && label.isNotEmpty()) 6f*density else 0f
         var size = textSp*resources.displayMetrics.scaledDensity
         paint.textSize = size
@@ -246,6 +312,7 @@ class KeyView(context: Context,private val theme: DeckTheme,private val kind: In
             glyph?.let { it.setBounds(x.toInt(),(cy-glyphSize/2f).toInt(),(x+glyphSize).toInt(),(cy+glyphSize/2f).toInt()); it.draw(canvas); x += glyphSize+gap }
             if (label.isNotEmpty()) canvas.drawText(label,x,cy+baseline,paint)
         }
+        canvas.restoreToCount(whole)
     }
     companion object { const val KEY = 0; const val RAIL = 1; const val ACCENT = 2 }
 }

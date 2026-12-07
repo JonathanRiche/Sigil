@@ -40,6 +40,7 @@ class RemoteCursorOverlay(context: Context) : View(context) {
         bitmap = Bitmap.createBitmap(argb,width,height,Bitmap.Config.ARGB_8888)
         shapeId = id; hotX = hotspotX; hotY = hotspotY; imagePixelToLogical = logicalPerPixel; invalidate()
     }
+    fun blankShape(id: Int) { bitmap = null; shapeId = id; invalidate() }
     fun position(id: Int, logicalX: Double, logicalY: Double, visible: Boolean) {
         require(logicalX.isFinite() && logicalY.isFinite())
         positionId = id; cursorX = logicalX; cursorY = logicalY; shown = visible; invalidate()

@@ -11,7 +11,7 @@ else
 fi
 for abi in arm64-v8a x86_64; do
   symbols=$("$nm_bin" --defined-only -D "$project_root/android/app/src/main/jniLibs/$abi/libgliff_android_core.so")
-  for method in viewport openSession openSessionWithMode openSessionOnOutput pollEvent sendControl remoteAction setClipboard requestClipboard closeSession; do
+  for method in viewport openSession openSessionWithMode openSessionOnOutput pollEvent sendControl remoteAction setClipboard requestClipboard closeSession openInput sendInput setAudio pollAudio; do
     if ! grep -q " T Java_dev_omarchy_gliff_NativeCore_${method}$" <<< "$symbols"; then
       printf 'Missing JNI export: %s %s\n' "$abi" "$method" >&2
       exit 1

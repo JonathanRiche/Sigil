@@ -54,12 +54,12 @@ The NDK compiler targets API 29, while the app minimum is API 30. This command b
 
 Output: `android/app/build/outputs/apk/debug/app-debug.apk`. This is a debug-signed preview. `assembleRelease` has no configured release signing identity; it does not establish an installable signed release. Do not publish a local debug keystore as a release key.
 
-Package ID is currently `dev.omarchy.gliff`; the app label is Sigil. The current version is `0.1.0-preview.4` (version code 5). Renaming the package would create a different installed app and would not automatically migrate remembered host trust or imported keys.
+Package ID is currently `dev.omarchy.gliff`; the app label is Sigil. The current version is `0.1.0-preview.5` (version code 6). Renaming the package would create a different installed app and would not automatically migrate remembered host trust or imported keys.
 
 ## Existing local helper scripts
 
 `scripts/build-native.sh` and `scripts/build-android.sh` source `scripts/local-env.sh`, which forces project-local Rustup/Cargo state and assumes previously provisioned toolchains beneath `.cache/toolchains`. They are convenient for that environment but do not provision a fresh checkout. `scripts/provision-local.sh` copies explicitly supplied existing installations; it is not a general public installer. The manual build above avoids those assumptions.
 
-Current JNI requires ten exports: viewport, openSession, openSessionWithMode, openSessionOnOutput, pollEvent, sendControl, remoteAction, setClipboard, requestClipboard and closeSession. Run `scripts/check-native-exports.sh` after copying both native libraries. It uses `ANDROID_NDK_HOME`, an explicit `LLVM_NM` executable, or `llvm-nm` on PATH; `NDK_HOST_TAG` can override the Linux x86_64 NDK host directory.
+Current JNI requires fourteen exports: viewport, openSession, openSessionWithMode, openSessionOnOutput, pollEvent, sendControl, remoteAction, setClipboard, requestClipboard, closeSession, openInput, sendInput, setAudio and pollAudio. Run `scripts/check-native-exports.sh` after copying both native libraries. It uses `ANDROID_NDK_HOME`, an explicit `LLVM_NM` executable, or `llvm-nm` on PATH; `NDK_HOST_TAG` can override the Linux x86_64 NDK host directory.
 
 No build or device-validation claim is implied by these instructions. The portable manual procedure has been reviewed against the current manifests but has not been executed on a clean external machine.

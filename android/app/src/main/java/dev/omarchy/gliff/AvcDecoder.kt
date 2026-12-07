@@ -19,7 +19,7 @@ class AvcDecoder(private val surface: Surface, private val output: (Long) -> Uni
     private val info = MediaCodec.BufferInfo()
     private var sequenceInfo: AvcSps.Info? = null
     fun configure(w: Int, h: Int) {
-        require(w in 2..4096 && h in 2..4096 && w.toLong() * h <= 3840L * 2160) { "Unsupported video dimensions" }
+        require(w in 2..StreamCeilings.MAX_SIDE && h in 2..StreamCeilings.MAX_SIDE && w.toLong() * h <= StreamCeilings.MAX_PIXELS) { "Unsupported video dimensions" }
         close()
         width = w; height = h; sps = null; pps = null; sequenceInfo = null
     }
@@ -53,8 +53,18 @@ class AvcDecoder(private val surface: Surface, private val output: (Long) -> Uni
             val capabilities = codecs.codecInfos.first { it.name == name }.getCapabilitiesForType("video/avc")
             val lowLatency = capabilities.isFeatureSupported(android.media.MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
             diagnostics?.codec = "$name,profile=${parsed.profile},level=${parsed.level}"
-            diagnostics?.lowLatency = if (lowLatency) "requested" else "unsupported"
-            if (lowLatency) format.setInteger(MediaFormat.KEY_LOW_LATENCY,1)
+            diagnostics?.lowLatency = if (lowLatency) "requested" else "vendor-keys-only"
+            // A remote desktop sends a frame only when the screen changes. A decoder that holds
+            // frames back for reordering would show each keystroke only after later frames push
+            // it out, so ask for immediate, decode-order output. The stream has no B-frames.
+            // Decoders ignore keys they do not know; the vendor keys cover hardware decoders
+            // that do not advertise the platform low-latency feature.
+            format.setInteger(MediaFormat.KEY_LOW_LATENCY,1)
+            format.setInteger(MediaFormat.KEY_PRIORITY,0)
+            for (key in listOf("vendor.qti-ext-dec-low-latency.enable","vendor.qti-ext-dec-picture-order.enable",
+                "vendor.rtc-ext-dec-low-latency.enable","vendor.low-latency.enable",
+                "vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req")) format.setInteger(key,1)
+            format.setInteger("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-rdy",-1)
             codec = MediaCodec.createByCodecName(name).also {
                 try {
                     it.configure(format, surface, null, 0)
@@ -128,15 +138,30 @@ class AvcDecoder(private val surface: Surface, private val output: (Long) -> Uni
             val codec = list.codecInfos.firstOrNull { it.name == name } ?: return false
             return codec.getCapabilitiesForType("video/avc").videoCapabilities.isSizeSupported(w,h)
         }
-        fun capabilities(): Pair<Int,Int> {
-            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-            for ((w,h) in listOf(1920 to 1080,1280 to 720,640 to 480)) {
-                val format = MediaFormat.createVideoFormat("video/avc",w,h).apply {
-                    setInteger(MediaFormat.KEY_PROFILE,android.media.MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
-                }
-                if (list.findDecoderForFormat(format) != null) return w to h
+        /**
+         * Limits of the decoder MediaCodec picks for an H.264 High stream, or null when it publishes none.
+         * Probed at a common size; the session later configures that same decoder by format.
+         */
+        fun limits(): DecoderLimits? = runCatching {
+            val format = MediaFormat.createVideoFormat("video/avc",1280,720).apply {
+                setInteger(MediaFormat.KEY_PROFILE,android.media.MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
             }
-            error("No supported H.264 High profile decoder")
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            val name = list.findDecoderForFormat(format) ?: error("No supported H.264 High profile decoder")
+            val video = list.codecInfos.firstOrNull { it.name == name }?.getCapabilitiesForType("video/avc")?.videoCapabilities ?: return null
+            Platform(name,video)
+        }.getOrElse { if (it is IllegalStateException) throw it else null }
+        private class Platform(override val name: String,private val video: android.media.MediaCodecInfo.VideoCapabilities) : DecoderLimits {
+            private val points = video.supportedPerformancePoints?.takeIf { it.isNotEmpty() }
+            override val rateSource = if (points != null) "performance points" else "declared rates"
+            override fun sizeSupported(width: Int,height: Int) = video.isSizeSupported(width,height)
+            override fun rateSupported(width: Int,height: Int,fps: Int): Boolean {
+                if (!video.isSizeSupported(width,height)) return false
+                // Performance points are the vendor's guaranteed sustained rates; the declared
+                // size-and-rate ranges are only codec limits, used when no points are listed.
+                val wanted = android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint(width,height,fps)
+                return points?.any { it.covers(wanted) } ?: video.areSizeAndRateSupported(width,height,fps.toDouble())
+            }
         }
     }
 }

@@ -252,6 +252,7 @@ async fn establish<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
     key: Option<keys::PrivateKey>,
     rejected: Arc<AtomicBool>,
     events: Option<mpsc::Sender<Vec<u8>>>,
+    wake: bool,
 ) -> Result<
     (
         client::Handle<PinnedHost>,
@@ -280,7 +281,7 @@ async fn establish<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
         discovered: discovered.clone(),
         rejected: rejected.clone(),
         verified: false,
-        events,
+        events: events.clone(),
         approval_sent: approval_sent.clone(),
     };
     let mut handle = tokio::time::timeout(
@@ -341,9 +342,30 @@ async fn establish<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
             );
         }
     }
-    let mut channel = handle
-        .channel_open_session()
+    if wake {
+        // A switched-off (idle or locked) display renders no frames, and a monitor that wakes
+        // mid-capture can drop and re-add its output, which ends Gliff's capture. So wake it
+        // before the mirror starts. Best effort and bounded (desktop helper timeout).
+        let waking = crate::desktop::wake_displays(&handle);
+        tokio::pin!(waking);
+        let verdict = match tokio::time::timeout(Duration::from_millis(700), &mut waking).await {
+            Ok(verdict) => verdict,
+            Err(_) => {
+                if let Some(events) = &events {
+                    let _ = events.try_send(session::text_event(1, "Connecting… waking the desktop display"));
+                }
+                waking.await
+            }
+        };
+        if let (Ok(verdict), Some(events)) = (&verdict, &events) {
+            if verdict.as_slice() == b"asleep" {
+                let _ = events.try_send(session::text_event(1, "Connecting… the desktop display stayed asleep"));
+            }
+        }
+    }
+    let mut channel = tokio::time::timeout(Duration::from_secs(10), handle.channel_open_session())
         .await
+        .map_err(|_| "SSH session channel timed out")?
         .map_err(|_| "SSH session channel failed")?;
     let command = if options.headless {
         crate::HEADLESS_SERVER_COMMAND.to_string()
@@ -353,18 +375,23 @@ async fn establish<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
     } else {
         crate::SERVER_COMMAND.to_string()
     };
-    channel
-        .exec(true, command)
-        .await
-        .map_err(|_| "remote server exec request failed")?;
-    // Do not discard an exec failure by blindly converting to an IO stream.
-    loop {
-        match channel.wait().await {
-            Some(ChannelMsg::Success) => break,
-            Some(ChannelMsg::ExtendedData { .. }) => {} // drain, do not log stderr
-            _ => return Err("remote gliff-server exec was rejected or closed"),
+    // Bounded, so a stalled host cannot hold an attempt until the whole setup deadline.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        channel
+            .exec(true, command)
+            .await
+            .map_err(|_| "remote server exec request failed")?;
+        // Do not discard an exec failure by blindly converting to an IO stream.
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Success) => break Ok(()),
+                Some(ChannelMsg::ExtendedData { .. }) => {} // drain, do not log stderr
+                _ => break Err("remote gliff-server exec was rejected or closed"),
+            }
         }
-    }
+    })
+    .await
+    .map_err(|_| "remote gliff-server did not start in time")??;
     Ok((handle, channel.into_stream()))
 }
 
@@ -387,13 +414,17 @@ pub async fn run(
     cancel: watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
     let (_tx, rx) = mpsc::channel(crate::desktop::QUEUE);
-    run_with_desktop(options, commands, rx, events, cancel).await
+    let input = Arc::new(crate::input::Input::new());
+    let audio = Arc::new(crate::audio::Audio::new());
+    run_with_desktop(options, commands, rx, input, audio, events, cancel).await
 }
 
 pub(crate) async fn run_with_desktop(
     options: ConnectOptions,
     commands: mpsc::Receiver<session::Control>,
     actions: mpsc::Receiver<crate::desktop::Action>,
+    input: Arc<crate::input::Input>,
+    audio: Arc<crate::audio::Audio>,
     events: mpsc::Sender<Vec<u8>>,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
@@ -438,6 +469,7 @@ pub(crate) async fn run_with_desktop(
                     key.clone(),
                     rejected.clone(),
                     Some(events.clone()),
+                    !options.headless,
                 )
                 .await
             }
@@ -476,13 +508,64 @@ pub(crate) async fn run_with_desktop(
     let width = options.width;
     let height = options.height;
     drop(options);
-    let result = tokio::select! {
-        result = session::run(stream, width, height, commands, events.clone(), cancel.clone()) => result,
-        _ = async {
-            crate::desktop::run(&handle, actions, events.clone(), cancel.clone()).await;
-            std::future::pending::<()>().await;
-        } => unreachable!(),
+    // Passthrough observes its own stop signal, so after the session ends it
+    // still gets a bounded moment to EOF the helper, which releases every pad.
+    let (stop_input, input_stopped) = watch::channel(false);
+    let passthrough = crate::input::run(&handle, &input, events.clone(), input_stopped);
+    tokio::pin!(passthrough);
+    // Desktop audio likewise has its own stop signal, so its helper gets EOF
+    // (ending the host capture) before the connection is torn down. Audio only
+    // returns once stopped; even so, its completion never ends the session.
+    let (stop_audio, audio_stopped) = watch::channel(false);
+    let sound = crate::audio::run(&handle, &audio, events.clone(), audio_stopped);
+    tokio::pin!(sound);
+    let mut sound_done = false;
+    let video = session::run(
+        stream,
+        width,
+        height,
+        commands,
+        events.clone(),
+        cancel.clone(),
+    );
+    tokio::pin!(video);
+    let desktop = async {
+        crate::desktop::run(&handle, actions, events.clone(), cancel.clone()).await;
+        std::future::pending::<()>().await;
     };
+    tokio::pin!(desktop);
+    let mut passthrough_done = false;
+    let result = loop {
+        tokio::select! {
+            result = &mut video => break result,
+            _ = &mut desktop => unreachable!(),
+            _ = &mut passthrough => {
+                passthrough_done = true;
+                break Err("controller passthrough stopped unexpectedly");
+            }
+            _ = &mut sound, if !sound_done => sound_done = true,
+        }
+    };
+    // Both side channels stop together within one bounded wait: EOF releases
+    // every pad and ends the audio capture.
+    let _ = stop_input.send(true);
+    let _ = stop_audio.send(true);
+    let _ = tokio::time::timeout(Duration::from_millis(700), async {
+        tokio::join!(
+            async {
+                if !passthrough_done {
+                    (&mut passthrough).await;
+                }
+            },
+            async {
+                if !sound_done {
+                    (&mut sound).await;
+                }
+            }
+        )
+    })
+    .await;
+    audio.close();
     let _ = tokio::time::timeout(
         Duration::from_millis(300),
         handle.disconnect(russh::Disconnect::ByApplication, "session closed", "en"),
@@ -651,7 +734,7 @@ mod ssh_tests {
             let rejected = Arc::new(AtomicBool::new(false));
             let result = tokio::time::timeout(
                 Duration::from_secs(10),
-                establish(client_io, &options, Some(auth), rejected.clone(), None),
+                establish(client_io, &options, Some(auth), rejected.clone(), None, false),
             )
             .await
             .unwrap();
@@ -735,6 +818,7 @@ mod ssh_tests {
                     None,
                     Arc::new(AtomicBool::new(false)),
                     Some(events),
+                    false,
                 ),
             )
             .await
@@ -813,6 +897,7 @@ mod cancellation_tests {
                 Some(key.clone()),
                 Arc::new(AtomicBool::new(false)),
                 None,
+                false,
             );
             let mut task = Box::pin(setup_or_cancel(
                 setup,
@@ -860,6 +945,123 @@ mod cancellation_tests {
             .unwrap();
             assert!(remaining.len() < 65536);
             assert!(server.write_all(b"SSH-2.0-test\r\n").await.is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+    use russh::server::{self, ChannelOpenHandle};
+    use russh::{Channel, ChannelId};
+
+    struct WakeServer {
+        commands: Arc<std::sync::Mutex<Vec<String>>>,
+        reject_wake: bool,
+    }
+    impl server::Handler for WakeServer {
+        type Error = russh::Error;
+        async fn auth_none(&mut self, _user: &str) -> Result<server::Auth, Self::Error> {
+            Ok(server::Auth::Accept)
+        }
+        async fn channel_open_session(
+            &mut self,
+            channel: Channel<server::Msg>,
+            reply: ChannelOpenHandle,
+            _session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            drop(channel);
+            reply.accept().await;
+            Ok(())
+        }
+        async fn exec_request(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            let command = String::from_utf8_lossy(data).to_string();
+            self.commands.lock().unwrap().push(command.clone());
+            if !command.starts_with("python3 -c ") {
+                session.channel_success(channel)?;
+            } else if self.reject_wake {
+                session.channel_failure(channel)?;
+            } else {
+                session.channel_success(channel)?;
+                session.data(channel, b"woke".to_vec())?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+            }
+            Ok(())
+        }
+    }
+
+    // A sleeping display renders nothing, so mirror setup wakes it first. The wake is best
+    // effort: a host whose helper fails still gets the fixed gliff-server command.
+    #[tokio::test]
+    async fn mirror_setup_wakes_displays_before_the_fixed_server_command() {
+        for reject_wake in [false, true] {
+            let host: keys::PrivateKey =
+                keys::ssh_key::private::Ed25519Keypair::from_seed(&[77; 32]).into();
+            let options = ConnectOptions {
+                host: "memory-only".into(),
+                port: 22,
+                user: "test-user".into(),
+                private_key: Zeroizing::new(String::new()),
+                passphrase: Zeroizing::new(String::new()),
+                fingerprint: host.public_key().fingerprint(HashAlg::Sha256).to_string(),
+                width: 1280,
+                height: 720,
+                headless: false,
+                output: None,
+            };
+            let config = server::Config {
+                keys: vec![host],
+                ..Default::default()
+            };
+            let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let handler = WakeServer {
+                commands: commands.clone(),
+                reject_wake,
+            };
+            let (client_io, server_io) = tokio::io::duplex(262144);
+            let server_task = tokio::spawn(async move {
+                if let Ok(running) = server::run_stream(Arc::new(config), server_io, handler).await
+                {
+                    let _ = running.await;
+                }
+            });
+            let (events, mut output) = mpsc::channel(8);
+            let (handle, _stream) = tokio::time::timeout(
+                Duration::from_secs(5),
+                establish(
+                    client_io,
+                    &options,
+                    None,
+                    Arc::new(AtomicBool::new(false)),
+                    Some(events),
+                    true,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let commands = commands.lock().unwrap().clone();
+            assert_eq!(commands.len(), 2, "{reject_wake}");
+            assert!(commands[0].starts_with("python3 -c '") && commands[0].ends_with("' 22 "));
+            assert_eq!(commands[1], crate::SERVER_COMMAND);
+            while let Ok(event) = output.try_recv() {
+                assert_ne!(
+                    event,
+                    session::text_event(1, "Connecting… the desktop display stayed asleep")
+                );
+            }
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "done", "en")
+                .await;
+            server_task.abort();
+            let _ = server_task.await;
         }
     }
 }

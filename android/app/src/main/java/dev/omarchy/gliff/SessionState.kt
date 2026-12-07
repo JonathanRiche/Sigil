@@ -105,4 +105,15 @@ object PointerMapping {
         if (nx !in 0.0..1.0 || ny !in 0.0..1.0) return null
         return nx*geometry.width*1000.0/geometry.scale to ny*geometry.height*1000.0/geometry.scale
     }
+    /** Like [remote], but a point in the letterbox or beyond the view (a mouse drag that leaves
+     * the picture) pins to the nearest desktop edge instead of being dropped. */
+    fun remoteClamped(x: Double, y: Double, surfaceWidth: Int, surfaceHeight: Int, geometry: SessionState.Geometry): Pair<Double,Double>? {
+        if (surfaceWidth <= 0 || surfaceHeight <= 0 || !x.isFinite() || !y.isFinite()) return null
+        val fit = minOf(surfaceWidth.toDouble()/geometry.viewWidth,surfaceHeight.toDouble()/geometry.viewHeight)
+        val pictureWidth = geometry.viewWidth*fit; val pictureHeight = geometry.viewHeight*fit
+        val nx = ((x-(surfaceWidth-pictureWidth)/2)/pictureWidth).coerceIn(0.0,1.0)
+        val ny = ((y-(surfaceHeight-pictureHeight)/2)/pictureHeight).coerceIn(0.0,1.0)
+        val width = geometry.width*1000.0/geometry.scale; val height = geometry.height*1000.0/geometry.scale
+        return (nx*width).coerceAtMost(maxOf(0.0,width-1)) to (ny*height).coerceAtMost(maxOf(0.0,height-1))
+    }
 }

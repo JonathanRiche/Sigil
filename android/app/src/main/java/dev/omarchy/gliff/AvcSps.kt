@@ -67,7 +67,13 @@ object AvcSps {
         val width = codedWidth-2*(cropLeft+cropRight)
         val height = codedHeight-2*(cropTop+cropBottom)
         require(width >= 2 && height >= 2 && codedWidth.toLong()*codedHeight <= 3840L*2160) { "AVC SPS dimensions exceed limits" }
-        var buffers = 16
+        // Without a VUI bitstream restriction the decoder must assume the level's largest DPB
+        // (H.264 A.3.1: MaxDpbMbs / frame size in macroblocks, at most 16). Gliff writes no VUI and
+        // level 5.1, so large frames get a few buffers rather than a fixed 16 that never fits 4K.
+        // A frame too large for its own level is inconsistent: keep the conservative 16.
+        val frameMbs = (codedWidth/16)*mapHeight
+        val levelFrames = maxDpbMbs(level)/frameMbs
+        var buffers = if (levelFrames >= 1) maxOf(references,minOf(16,levelFrames)) else 16
         if (b.read(1) != 0) {
             if (b.read(1) != 0 && b.read(8) == 255) { require(b.read(16) > 0 && b.read(16) > 0) }
             if (b.read(1) != 0) b.read(1)
@@ -91,6 +97,11 @@ object AvcSps {
         }
         require(codedWidth.toLong()*codedHeight*(buffers+4)*3/2 <= 128L*1024*1024) { "AVC decoded-buffer budget exceeded" }
         return Info(profile,level,codedWidth,codedHeight,width,height,references)
+    }
+    /** H.264 Table A-1 MaxDpbMbs. Level 1b is coded as 11 with constraint_set3 or as 9; both share level 1.1's row here, which is larger. */
+    fun maxDpbMbs(level: Int) = when (level) {
+        10 -> 396; 11 -> 900; 12, 13, 20 -> 2376; 21 -> 4752; 22, 30 -> 8100; 31 -> 18000; 32 -> 20480
+        40, 41 -> 32768; 42 -> 34816; 50 -> 110400; 51, 52 -> 184320; else -> 184320
     }
     fun validate(nal: ByteArray, width: Int, height: Int): Info = parse(nal).also {
         require(it.width == width && it.height == height) { "AVC SPS dimensions do not match stream configuration" }
