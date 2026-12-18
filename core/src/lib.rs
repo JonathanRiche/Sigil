@@ -4,6 +4,9 @@
 pub mod audio;
 mod bridge;
 mod desktop;
+/// C ABI for the iOS app (Swift). Not built into the Android library.
+#[cfg(any(target_os = "ios", test))]
+pub mod ffi;
 pub mod input;
 pub mod protocol;
 pub mod session;

@@ -18,9 +18,17 @@ REVIEW-*.md
 PUBLICATION.md
 core/STATUS.md
 core/*.sha256
+ios/STATUS.md
+ios/scripts/install-on-ipad.sh
+ios/Native/lib/
+ios/Sigil.xcodeproj/
+ios/Sigil/Info.plist
 # Signing material is supplied outside the source tree
 *.jks
 *.keystore
+*.p8
+*.p12
+*.mobileprovision
 keystore.properties
 signing.properties
 .env

@@ -386,6 +386,9 @@ async fn establish<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
             match channel.wait().await {
                 Some(ChannelMsg::Success) => break Ok(()),
                 Some(ChannelMsg::ExtendedData { .. }) => {} // drain, do not log stderr
+                // OpenSSH's sshd (e.g. macOS Remote Login) enlarges the session
+                // window before it confirms the exec; that is not a rejection.
+                Some(ChannelMsg::WindowAdjusted { .. }) => {}
                 _ => break Err("remote gliff-server exec was rejected or closed"),
             }
         }

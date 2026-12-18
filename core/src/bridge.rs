@@ -20,16 +20,16 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
-struct Entry {
-    commands: mpsc::Sender<Control>,
-    actions: mpsc::Sender<crate::desktop::Action>,
-    input: Arc<crate::input::Input>,
-    audio: Arc<crate::audio::Audio>,
-    events: Mutex<mpsc::Receiver<Vec<u8>>>,
-    terminal: Mutex<VecDeque<Vec<u8>>>,
-    cancel: watch::Sender<bool>,
+pub(crate) struct Entry {
+    pub(crate) commands: mpsc::Sender<Control>,
+    pub(crate) actions: mpsc::Sender<crate::desktop::Action>,
+    pub(crate) input: Arc<crate::input::Input>,
+    pub(crate) audio: Arc<crate::audio::Audio>,
+    pub(crate) events: Mutex<mpsc::Receiver<Vec<u8>>>,
+    pub(crate) terminal: Mutex<VecDeque<Vec<u8>>>,
+    pub(crate) cancel: watch::Sender<bool>,
 }
-struct Registry {
+pub(crate) struct Registry {
     entries: Mutex<Vec<(u64, Arc<Entry>)>>,
     active: AtomicBool,
     next_id: AtomicU64,
@@ -42,10 +42,10 @@ struct Registration {
     events: mpsc::Sender<Vec<u8>>,
     cancel: watch::Receiver<bool>,
 }
-static REGISTRY: Registry = Registry::new();
+pub(crate) static REGISTRY: Registry = Registry::new();
 static RUNTIME: OnceLock<Result<Runtime, ()>> = OnceLock::new();
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 fn discard_events(entry: &Entry) -> Option<Vec<u8>> {
@@ -135,7 +135,7 @@ impl Registry {
         terminal.push_back(vec![6]);
         self.active.store(false, Ordering::Release);
     }
-    fn close(&self, id: jlong) {
+    pub(crate) fn close(&self, id: jlong) {
         let mut entries = lock(&self.entries);
         if let Some(index) = entries.iter().position(|(key, _)| *key == id as u64) {
             let (_, entry) = entries.swap_remove(index);
@@ -147,10 +147,10 @@ impl Registry {
         }
     }
 }
-fn entry(id: jlong) -> Option<Arc<Entry>> {
+pub(crate) fn entry(id: jlong) -> Option<Arc<Entry>> {
     REGISTRY.get(id)
 }
-fn start(options: ConnectOptions) -> Option<u64> {
+pub(crate) fn start(options: ConnectOptions) -> Option<u64> {
     options.validate().ok()?;
     let runtime = RUNTIME
         .get_or_init(|| {

@@ -1,0 +1,223 @@
+name: iOS TestFlight
+
+on:
+  push:
+    tags:
+      - "ios-v*"
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: "Optional CFBundleVersion override (defaults to Info.plist base + run number)"
+        required: false
+        type: string
+      marketing_version:
+        description: "Optional CFBundleShortVersionString override (defaults to tag version or ios/project.yml)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-testflight-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  testflight:
+    name: Build, Sign & Upload Sigil (iOS/iPadOS)
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify runner environment and secrets
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          sw_vers
+          xcodebuild -version
+
+          missing=()
+          [ -n "$ASC_KEY_ID" ] || missing+=("ASC_KEY_ID")
+          [ -n "$ASC_ISSUER_ID" ] || missing+=("ASC_ISSUER_ID")
+          [ -n "$ASC_PRIVATE_KEY" ] || missing+=("ASC_PRIVATE_KEY")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required GitHub repository secret(s): ${missing[*]}"
+            exit 1
+          fi
+
+      - name: Install Rust toolchain (aarch64-apple-ios)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Cargo dependencies and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-aarch64
+
+      - name: Install XcodeGen
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Build Rust static library for iOS
+        run: |
+          set -euo pipefail
+          export CARGO_HOME="$HOME/.cargo"
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          bash ios/scripts/build-rust.sh device
+          lib="ios/Native/lib/aarch64-apple-ios/libgliff_android_core.a"
+          test -s "$lib"
+          ls -lh "$lib"
+          lipo -info "$lib"
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          xcodegen generate
+
+      - name: Resolve and apply version and build number
+        env:
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+          INPUT_MARKETING_VERSION: ${{ inputs.marketing_version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          PLIST="ios/Sigil/Info.plist"
+          CURRENT_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST")
+          CURRENT_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$PLIST")
+
+          MARKETING_VERSION="$CURRENT_VERSION"
+          if [ -n "$INPUT_MARKETING_VERSION" ]; then
+            MARKETING_VERSION="$INPUT_MARKETING_VERSION"
+          elif [ "$REF_TYPE" = "tag" ] && [[ "$REF_NAME" == ios-v* ]]; then
+            # Strip ios-v prefix and any prerelease suffix (CFBundleShortVersionString must be numeric X.Y.Z).
+            TAG_VERSION="${REF_NAME#ios-v}"
+            TAG_VERSION="${TAG_VERSION%%-*}"
+            if [[ "$TAG_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+              MARKETING_VERSION="$TAG_VERSION"
+            else
+              echo "::warning::Tag '$REF_NAME' did not yield a numeric version; keeping '$CURRENT_VERSION'"
+            fi
+          fi
+
+          if [ -n "$INPUT_BUILD_NUMBER" ]; then
+            BUILD_NUMBER="$INPUT_BUILD_NUMBER"
+          else
+            if [[ "$CURRENT_BUILD" =~ ^[0-9]+$ ]]; then
+              BUILD_NUMBER="$((CURRENT_BUILD + RUN_NUMBER))"
+            else
+              BUILD_NUMBER="$RUN_NUMBER"
+            fi
+          fi
+
+          if ! [[ "$MARKETING_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+            echo "::error::Invalid CFBundleShortVersionString '$MARKETING_VERSION' (expected numeric X.Y.Z)."
+            exit 1
+          fi
+          if ! [[ "$BUILD_NUMBER" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+            echo "::error::Invalid CFBundleVersion '$BUILD_NUMBER' (expected numeric integer or X.Y.Z)."
+            exit 1
+          fi
+
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $MARKETING_VERSION" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$PLIST"
+
+          echo "MARKETING_VERSION=$MARKETING_VERSION" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
+          echo "Resolved Sigil version: ${MARKETING_VERSION} (${BUILD_NUMBER})"
+
+      - name: Configure App Store Connect API key
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          KEY_DIR="${RUNNER_TEMP}/private_keys"
+          KEY_PATH="${KEY_DIR}/AuthKey_${ASC_KEY_ID}.p8"
+          mkdir -p "$KEY_DIR"
+          chmod 700 "$KEY_DIR"
+
+          # Accept either raw PEM contents or base64-encoded .p8 contents.
+          if printf '%s' "$ASC_PRIVATE_KEY" | grep -q "BEGIN PRIVATE KEY"; then
+            printf '%s\n' "$ASC_PRIVATE_KEY" | tr -d '\r' > "$KEY_PATH"
+          else
+            printf '%s' "$ASC_PRIVATE_KEY" | tr -d '\r\n ' | openssl base64 -d -A > "$KEY_PATH"
+          fi
+
+          if ! grep -q "BEGIN PRIVATE KEY" "$KEY_PATH"; then
+            echo "::error::ASC_PRIVATE_KEY is neither a valid PEM nor a base64-encoded .p8 private key."
+            exit 1
+          fi
+
+          chmod 600 "$KEY_PATH"
+          echo "ASC_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
+
+      - name: Archive Sigil for iOS
+        working-directory: ios
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          xcodebuild archive \
+            -project Sigil.xcodeproj \
+            -scheme Sigil \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "${RUNNER_TEMP}/Sigil.xcarchive" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            DEVELOPMENT_TEAM=38GQPVTPNT \
+            CODE_SIGN_STYLE=Automatic \
+            ONLY_ACTIVE_ARCH=NO \
+            MARKETING_VERSION="$MARKETING_VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER"
+
+      - name: Export and upload to TestFlight
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          xcodebuild -exportArchive \
+            -archivePath "${RUNNER_TEMP}/Sigil.xcarchive" \
+            -exportPath "${RUNNER_TEMP}/export" \
+            -exportOptionsPlist "${GITHUB_WORKSPACE}/.github/ExportOptions-AppStore.plist" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+
+      - name: Clean up App Store Connect API key
+        if: always()
+        run: |
+          rm -rf "${RUNNER_TEMP}/private_keys"
+
+      - name: Write job summary
+        run: |
+          cat <<EOF >> "$GITHUB_STEP_SUMMARY"
+          ### Sigil iOS/iPadOS TestFlight Upload
+
+          | Field | Value |
+          | --- | --- |
+          | Bundle ID | \`dev.omarchy.sigil\` |
+          | Team | RICHE VENTURES, INC. (\`38GQPVTPNT\`) |
+          | Version | \`${MARKETING_VERSION}\` |
+          | Build | \`${BUILD_NUMBER}\` |
+          | Commit | \`${GITHUB_SHA}\` |
+          EOF
